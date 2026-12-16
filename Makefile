@@ -4,12 +4,13 @@ ARCHIVE := .build/scs_sdk_1_14.zip
 SHA := c6c1f7376b7324994d9f9c567f3c4141fbbf305b6bf803bc4cfeef2437b2023a
 FLAGS := -std=c++17 -arch x86_64 -mmacosx-version-min=11.0 -Wall -Wextra -Werror -O2 -Isrc -isystem $(SDK)/include
 PLUGIN := dist/RoutePilot.dylib
-COMMON := src/plugin.cpp src/platform.hpp src/pilot.hpp $(SDK)/.ready
+SOURCES := src/plugin.cpp src/map.cpp
+COMMON := $(SOURCES) src/platform.hpp src/pilot.hpp src/map.hpp src/navigation.hpp $(SDK)/.ready
 GAME ?= $(HOME)/Library/Application Support/Steam/steamapps/common/Euro Truck Simulator 2
 BIN := $(GAME)/Euro Truck Simulator 2.app/Contents/MacOS
 
 .DELETE_ON_ERROR:
-.PHONY: all test install package
+.PHONY: all test install package probe
 all: $(PLUGIN)
 
 $(ARCHIVE):
@@ -21,15 +22,23 @@ $(SDK)/.ready: $(ARCHIVE)
 	@unzip -qo $< 'include/*' sdk_license.txt -d $(SDK)
 	@touch $@
 
-$(PLUGIN): $(COMMON) src/mac.mm Makefile
+$(PLUGIN): $(COMMON) src/mac.mm src/capture.mm Makefile
 	@mkdir -p dist
-	$(CXX) $(FLAGS) -dynamiclib -framework AppKit src/plugin.cpp src/mac.mm -o $@ \
+	$(CXX) $(FLAGS) -dynamiclib -fobjc-arc -framework AppKit -weak_framework ScreenCaptureKit \
+		-framework CoreMedia -framework CoreVideo $(SOURCES) src/mac.mm src/capture.mm -o $@ \
 		-Wl,-exported_symbol,_scs_input_init,-exported_symbol,_scs_input_shutdown \
 		-Wl,-exported_symbol,_scs_telemetry_init,-exported_symbol,_scs_telemetry_shutdown
 	@codesign -s - -f $@
 
-.build/test: $(COMMON) tests/test.cpp Makefile
-	$(CXX) $(FLAGS) src/plugin.cpp tests/test.cpp -o $@
+.build/test: $(COMMON) tests/test.cpp tests/navigation.cpp Makefile
+	$(CXX) $(FLAGS) $(SOURCES) tests/test.cpp tests/navigation.cpp -o $@
+
+.build/probe: src/map.cpp src/map.hpp tests/probe.mm Makefile
+	@mkdir -p .build
+	$(CXX) $(FLAGS) src/map.cpp tests/probe.mm -framework CoreGraphics -framework ImageIO -framework CoreFoundation -o $@
+
+probe: .build/probe
+	.build/probe "$(SHOT)"
 
 test: $(PLUGIN) .build/test
 	codesign --verify --strict $(PLUGIN)

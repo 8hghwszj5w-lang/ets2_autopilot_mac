@@ -42,20 +42,26 @@ struct Frame {
     Point truck;
     double heading, limit, steer, throttle, brake, cruise;
     bool parked, engine;
+    double remaining = -1, scale = 0;
+    int gear = 0;
 };
 
 struct Driver {
     size_t segment = 0;
     double steer = 0, throttle = 0, brake = 0;
+    bool parkPulse = false;
+
+    // Steering telemetry is left-positive, the semantic axis right-positive.
+    bool released(const Frame &f) const {
+        return f.truck.valid() && !f.parked && f.engine && f.cruise == 0 &&
+               std::abs(f.steer + steer) < 0.25 && f.throttle <= throttle + 0.18 &&
+               f.brake <= brake + 0.08 && std::isfinite(f.heading) && std::isfinite(f.limit);
+    }
 
     // Called with a validated route; a false result requires immediate disengagement.
     bool follow(const Route &path, const Frame &f, bool engaging, double dt) {
         const Point p = f.truck;
-        // The game's steering telemetry is left-positive, the semantic axis right-positive.
-        if (!p.valid() || p.speed < (engaging ? 2.0 : 1.0) || f.parked || !f.engine ||
-            !(f.cruise == 0 && std::abs(f.steer + steer) < 0.25 &&
-              f.throttle <= throttle + 0.18 && f.brake <= brake + 0.08) ||
-            !std::isfinite(f.heading) || !std::isfinite(f.limit)) return false;
+        if (!released(f) || p.speed < (engaging ? 2.0 : 1.0)) return false;
 
         // North is -Z, west is -X. Match by projection, height and direction. After
         // engagement search only nearby segments, not other passes through an intersection.

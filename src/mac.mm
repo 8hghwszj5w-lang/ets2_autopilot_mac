@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include "platform.hpp"
 
 namespace pilot {
@@ -11,12 +12,15 @@ Key hotkey() {
     const auto keys = flags & (shift | ctrl | option);
     if (keys == (shift | ctrl)) return Key::record;
     if (keys == (shift | option)) return Key::drive;
+    // Right Option can toggle the game's lane assistant. Ignore it when the
+    // keyboard reports sided modifiers; some keyboards only send generic flags.
+    if (keys == option && !(flags & NX_DEVICERALTKEYMASK)) return Key::option;
     return keys ? Key::partial : Key::released;
 }
 
 void sound(Cue cue) {
     @autoreleasepool {
-        NSString *names[] = {@"Tink", @"Glass", @"Ping", @"Basso"};
+        NSString *names[] = {@"Tink", @"Glass", @"Ping", @"Basso", @"Pop", @"Hero"};
         [[NSSound soundNamed:names[static_cast<int>(cue)]] play];
     }
 }

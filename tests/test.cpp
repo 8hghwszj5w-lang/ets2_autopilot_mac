@@ -12,14 +12,26 @@ namespace pilot {
 // The test host supplies keys and route storage without touching the player's data.
 Key key = Key::released;
 Route saved;
+MapSample sample;
+bool capturing = false;
+Cue lastCue{};
 Key hotkey() { return key; }
-void sound(Cue) {}
+void sound(Cue cue) { lastCue = cue; }
+bool startMap() { assert(!capturing); return capturing = true; }
+MapSample mapSample() { assert(capturing); return sample; }
+void stopMap() { capturing = false; }
 bool save(const Route &path) { saved = path; return true; }
 Route load() { return saved; }
 } // namespace pilot
 
 using namespace pilot;
-using Axes = std::array<float, 3>;
+using Axes = std::array<float, 4>;
+struct GPS {
+    float left = 0, scale = 3, limit = 0;
+    int gear = 1;
+    bool parked = false;
+} gps;
+Guide navigationTests();
 scs_input_device_t device{};
 scs_telemetry_event_callback_t onEvent;
 struct Binding { scs_value_type_t type; scs_telemetry_channel_callback_t fn; void *ctx; };
@@ -31,9 +43,12 @@ void init(decltype(&scs_input_init) input, decltype(&scs_telemetry_init) telemet
     in.common.game_id = tel.common.game_id = "eut2";
     in.common.log = tel.common.log = [](scs_log_type_t, const char *) {};
     in.register_device = [](const scs_input_device_t *d) {
-        assert(d->type == SCS_INPUT_DEVICE_TYPE_semantical && d->input_count == 3);
-        const std::string names[] = {"steering", "aforward", "abackward"};
-        for (int i = 0; i < 3; ++i) assert(d->inputs[i].name == names[i]);
+        assert(d->type == SCS_INPUT_DEVICE_TYPE_semantical && d->input_count == 4);
+        const std::string names[] = {"steering", "aforward", "abackward", "parkingbrake"};
+        for (int i = 0; i < 4; ++i) {
+            assert(d->inputs[i].name == names[i]);
+            assert(d->inputs[i].value_type == (i == 3 ? SCS_VALUE_TYPE_bool : SCS_VALUE_TYPE_float));
+        }
         device = *d;
         return SCS_RESULT_ok;
     };
@@ -58,11 +73,11 @@ Axes poll(Key k = Key::released) {
     key = k;
     Axes axes{};
     scs_input_event_t e{};
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < axes.size(); ++i) {
         const auto flags = i ? 0 : SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
         assert(device.input_event_callback(&e, flags, nullptr) == SCS_RESULT_ok);
         assert(e.input_index == i);
-        axes[i] = e.value_float.value;
+        axes[i] = i == 3 ? e.value_bool.value : e.value_float.value;
     }
     assert(device.input_event_callback(&e, 0, nullptr) == SCS_RESULT_not_found);
     return axes;
@@ -74,7 +89,12 @@ Axes step(Key k, int metres, float speed = 10, float brake = 0, bool missing = f
         scs_value_t value{};
         value.type = b.type;
         if (name == "truck.world.placement") value.value_dplacement.position.z = -metres;
+        else if (name == "truck.brake.parking") value.value_bool.value = gps.parked;
         else if (b.type == SCS_VALUE_TYPE_bool) value.value_bool.value = name == "truck.engine.enabled";
+        else if (name == "truck.displayed.gear") value.value_s32.value = gps.gear;
+        else if (name == "truck.navigation.distance") value.value_float.value = gps.left;
+        else if (name == "truck.navigation.speed.limit") value.value_float.value = gps.limit;
+        else if (name == "local.scale") value.value_float.value = gps.scale;
         else if (name == "truck.speed") value.value_float.value = speed;
         else if (name == "truck.input.brake") value.value_float.value = brake;
         else value.value_float.value = 0;
@@ -137,6 +157,58 @@ void curves(double sign) {
     assert(!d.follow(bend, f, false, 0.02));
 }
 
+void navigationSDK(const Guide &straight) {
+    const auto idle = Key::released;
+    auto request = [&] {
+        sample = {straight, 1};
+        for (auto key : {idle, Key::option, Key::option, idle, Key::option, idle})
+            assert(step(key, 0, 0) == Axes{});
+    };
+    request(); // no route: do not open a window feed or use the saved path
+    assert(!capturing && lastCue == Cue::takeover);
+    gps.left = 900;
+    gps.gear = -1;
+    request();
+    assert(!capturing);
+    for (int reason = 0; reason < 11; ++reason) {
+        gps = {900};
+        if (reason == 10) gps.left = 36;
+        request();
+        assert(capturing && lastCue == Cue::searching && step(idle, 0, 0) == Axes{});
+        ++sample.serial;
+        auto start = step(idle, 0, 0);
+        assert(lastCue == Cue::driving && start[1] > 0 && start[2] == 0 && start[3] == 0);
+        gps.limit = 4;
+        auto slowing = step(idle, 1, 8);
+        assert(slowing[1] == 0 && slowing[2] > 0 && slowing[3] == 0);
+        if (reason == 0) sample.guide = {};
+        if (reason == 1) sample.age = 0.3;
+        if (reason == 2) sample.failed = true;
+        if (reason == 3) gps.left = 0; // far-away disappearance is not an arrival
+        if (reason == 4) gps.gear = -1;
+        if (reason == 5) sample.guide.x -= 50;
+        if (reason == 6) gps.left = NAN;
+        if (reason == 10) sample.guide = {}; // even near the end, a hidden HUD is not a short stub
+        assert(step(reason == 7 ? Key::cancel : idle, 2, 7, reason == 8 ? 1 : 0, reason == 9) == Axes{});
+        assert(!capturing && lastCue == Cue::takeover && step(idle, 3, 7) == Axes{});
+    }
+    gps = {19 * 18, 19}; // scaled metres from the advisor
+    request();
+    ++sample.serial;
+    assert(step(idle, 0, 0)[1] > 0);
+    gps.left = 19 * 11;
+    assert(step(idle, 7, 6)[2] > 0);
+    gps.left = 19 * 4;
+    assert(step(idle, 14, 2)[2] > 0 && !capturing);
+    gps.left = 0;
+    auto hold = step(idle, 15, 0);
+    assert(hold[1] == 0 && hold[2] > 0 && hold[3] == 1);
+    assert(step(idle, 15, 0)[3] == 0); // do not toggle parking off while awaiting confirmation
+    gps.parked = true;
+    assert(step(idle, 15, 0) == Axes{} && lastCue == Cue::arrived);
+    assert(poll() == Axes{} && !capturing);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
@@ -155,4 +227,6 @@ int main(int argc, char **argv) {
     curves(1);
     curves(-1);
     std::puts("OK: recording, playback, speed control, disengagement, left/right turns");
+    navigationSDK(navigationTests());
+    std::puts("OK: navigation interlocks, launch, speed limit, loss of guidance and confirmed parking");
 }
