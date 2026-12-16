@@ -1,5 +1,7 @@
 .build/
 dist/
+*.rps
+__pycache__/
 .DS_Store
 DerivedData/
 xcuserdata/

@@ -20,7 +20,8 @@ Key hotkey() {
 
 void sound(Cue cue) {
     @autoreleasepool {
-        NSString *names[] = {@"Tink", @"Glass", @"Ping", @"Basso", @"Pop", @"Hero"};
+        NSString *names[] = {@"Tink", @"Glass", @"Ping", @"Basso", @"Pop", @"Hero",
+                             @"Morse", @"Purr", @"Bottle", @"Blow", @"Funk", @"Submarine"};
         [[NSSound soundNamed:names[static_cast<int>(cue)]] play];
     }
 }
@@ -50,6 +51,31 @@ Route load() {
         Route result(size / sizeof(Point));
         [data getBytes:result.data() length:size];
         return result;
+    }
+}
+
+bool loadStations(Stations &sites, bool learned) {
+    @autoreleasepool {
+        NSString *file = [folder() stringByAppendingPathComponent:learned ? @"learned.rps" : @"map.rps"];
+        auto manager = [NSFileManager defaultManager];
+        sites.clear();
+        if (![manager fileExistsAtPath:file]) return true;
+        const auto size = [[manager attributesOfItemAtPath:file error:nil] fileSize];
+        if (!size || size > maxIndexBytes) return false;
+        NSData *data = [NSData dataWithContentsOfFile:file];
+        return data.length == size && decodeStations(static_cast<const uint8_t *>(data.bytes), size, sites);
+    }
+}
+
+bool saveStation(const Station &s) {
+    @autoreleasepool {
+        Stations sites;
+        if (!loadStations(sites, true) || !remember(sites, s)) return false;
+        const auto bytes = encodeStations(sites);
+        if (bytes.empty() || ![[NSFileManager defaultManager] createDirectoryAtPath:folder()
+             withIntermediateDirectories:YES attributes:nil error:nil]) return false;
+        NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+        return [data writeToFile:[folder() stringByAppendingPathComponent:@"learned.rps"] atomically:YES];
     }
 }
 } // namespace pilot

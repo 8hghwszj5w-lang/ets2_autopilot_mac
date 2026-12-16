@@ -1,11 +1,14 @@
 #include "platform.hpp"
 #include "navigation.hpp"
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <scssdk_input.h>
 #include <scssdk_telemetry.h>
 #include <eurotrucks2/scssdk_eut2.h>
 #include <common/scssdk_telemetry_common_channels.h>
+#include <common/scssdk_telemetry_common_configs.h>
+#include <common/scssdk_telemetry_common_gameplay_events.h>
 #include <common/scssdk_telemetry_truck_common_channels.h>
 
 namespace {
@@ -31,39 +34,33 @@ CHANNEL(engine_enabled, bool);
 CHANNEL(displayed_gear, s32);
 CHANNEL(navigation_distance, float);
 CHANNEL(navigation_speed_limit, float);
+CHANNEL(fuel, float);
+CHANNEL(fuel_range, float);
+CHANNEL(fuel_warning, bool);
 #undef CHANNEL
 Channel scale{SCS_TELEMETRY_CHANNEL_local_scale, SCS_VALUE_TYPE_float};
+Channel rest{SCS_TELEMETRY_CHANNEL_next_rest_stop, SCS_VALUE_TYPE_s32};
+double capacity = -1;
+uint64_t tolls = 0;
 Channel *channels[] = {&world_placement, &speed, &input_steering, &input_throttle, &input_brake,
                        &cruise_control, &parking_brake, &engine_enabled};
-Channel *optional[] = {&navigation_speed_limit, &navigation_distance, &scale, &displayed_gear};
+Channel *optional[] = {&navigation_speed_limit, &navigation_distance, &scale, &displayed_gear,
+                       &fuel, &fuel_range, &fuel_warning, &rest};
 
-// Control and Shift are gear bindings in the default real-automatic layout.
-// Require two distinct short Option taps, not a chord, repeat or long press.
-struct Taps {
-    Clock::time_point down{}, released{};
-    bool navigate(Key key, Clock::time_point now) {
-        if (key == Key::option) {
-            if (down == Clock::time_point{}) down = now;
-        } else if (key == Key::released) {
-            if (down == Clock::time_point{}) return false;
-            const bool shortTap = now - down < 400ms;
-            const bool twice = shortTap && released != Clock::time_point{} && down - released < 500ms;
-            down = {};
-            released = shortTap && !twice ? now : Clock::time_point{};
-            return twice;
-        } else *this = {};
-        return false;
-    }
-} taps;
+Taps taps;
 
 enum class Mode { idle, recording, driving, navigation };
 Mode mode = Mode::idle;
 Driver driver;
 Navigator navigator;
 Route path;
+std::vector<Stop> markers;
+Stations learned, indexed;
+Visit visit;
 Frame frame{};
 Clock::time_point received{}, polled{};
 bool running = false, fresh = false, armed = false;
+bool stationRecording = false;
 scs_log_t logger = nullptr;
 
 void feedback(Cue cue, const char *message) {
@@ -76,6 +73,7 @@ void reset() {
     mode = Mode::idle;
     driver = {};
     navigator = {};
+    visit = {};
     taps = {};
     armed = false;
 }
@@ -91,7 +89,19 @@ void channel(scs_string_t, scs_u32_t, const scs_value_t *value, scs_context_t co
 }
 
 void event(scs_event_t kind, const void *info, scs_context_t) {
-    if (kind == SCS_TELEMETRY_EVENT_paused || kind == SCS_TELEMETRY_EVENT_started) {
+    if (kind == SCS_TELEMETRY_EVENT_configuration && info) {
+        const auto &cfg = *static_cast<const scs_telemetry_configuration_t *>(info);
+        if (cfg.id && !std::strcmp(cfg.id, "truck")) {
+            capacity = -1;
+            for (auto a = cfg.attributes; a && a->name; ++a) {
+                if (!std::strcmp(a->name, SCS_TELEMETRY_CONFIG_ATTRIBUTE_fuel_capacity) &&
+                    a->value.type == SCS_VALUE_TYPE_float) capacity = a->value.value_float.value;
+            }
+        }
+    } else if (kind == SCS_TELEMETRY_EVENT_gameplay && info) {
+        auto id = static_cast<const scs_telemetry_gameplay_event_t *>(info)->id;
+        if (id && !std::strcmp(id, SCS_TELEMETRY_GAMEPLAY_EVENT_player_tollgate_paid)) ++tolls;
+    } else if (kind == SCS_TELEMETRY_EVENT_paused || kind == SCS_TELEMETRY_EVENT_started) {
         running = kind == SCS_TELEMETRY_EVENT_started;
         fresh = false;
         cancel();
@@ -120,7 +130,11 @@ void event(scs_event_t kind, const void *info, scs_context_t) {
                  parking_brake.value.value_bool.value != 0, engine_enabled.value.value_bool.value != 0,
                  navigation_distance.value.type == SCS_VALUE_TYPE_float ? navigation_distance.value.value_float.value : -1.0,
                  scale.value.type == SCS_VALUE_TYPE_float ? scale.value.value_float.value : 1.0,
-                 displayed_gear.value.type == SCS_VALUE_TYPE_s32 ? displayed_gear.value.value_s32.value : -1};
+                 displayed_gear.value.type == SCS_VALUE_TYPE_s32 ? displayed_gear.value.value_s32.value : -1,
+                 fuel.value.type == SCS_VALUE_TYPE_float ? fuel.value.value_float.value : -1.0, capacity,
+                 fuel_range.value.type == SCS_VALUE_TYPE_float ? fuel_range.value.value_float.value : -1.0,
+                 rest.value.type == SCS_VALUE_TYPE_s32 ? rest.value.value_s32.value : INT32_MIN,
+                 fuel_warning.value.type == SCS_VALUE_TYPE_bool && fuel_warning.value.value_bool.value, tolls};
         received = Clock::now();
         fresh = true;
     }
@@ -135,7 +149,8 @@ void tick() {
         cancel();
         return;
     }
-    const bool navigate = taps.navigate(key, now);
+    const auto gesture = mode == Mode::recording ? Gesture::none : taps.update(key, now);
+    const bool navigate = gesture == Gesture::navigation;
     if (key == Key::released) armed = true;
     const bool pressed = armed && (key == Key::record || key == Key::drive || navigate);
     const double dt = std::chrono::duration<double>(elapsed).count();
@@ -144,7 +159,11 @@ void tick() {
         armed = false;
         if (mode == Mode::recording && key == Key::record) {
             reset();
-            if (validRoute(path) && save(path)) feedback(Cue::saved, "[RoutePilot] Route saved.");
+            if (stationRecording) {
+                Station s{std::move(path), std::move(markers)};
+                if (validStation(s) && saveStation(s)) feedback(Cue::saved, "[RoutePilot] Station saved.");
+                else feedback(Cue::takeover, "[RoutePilot] Invalid station, missing exit or save failed.");
+            } else if (validRoute(path) && save(path)) feedback(Cue::saved, "[RoutePilot] Route saved.");
             else feedback(Cue::takeover, "[RoutePilot] Route too short or save failed.");
             return;
         }
@@ -152,6 +171,14 @@ void tick() {
         if (navigate) {
             if (!Navigator::canStart(frame))
                 return feedback(Cue::takeover, "[RoutePilot] Need GPS, forward gear, released controls and speed <= 43 km/h.");
+            if (!loadStations(learned, true) || !loadStations(indexed, false))
+                return feedback(Cue::takeover, "[RoutePilot] Bad station file. Check learned.rps and map.rps.");
+            if (logger) {
+                char counts[120];
+                std::snprintf(counts, sizeof counts, "[RoutePilot] Station routes: %zu learned, %zu from map.",
+                              learned.size(), indexed.size());
+                logger(SCS_LOG_TYPE_message, counts);
+            }
             mode = Mode::navigation;
             if (!startMap()) {
                 reset();
@@ -160,6 +187,8 @@ void tick() {
             feedback(Cue::searching, "[RoutePilot] Looking for a red GPS route. Controls neutral.");
         } else if (key == Key::record) {
             path.clear();
+            markers.clear();
+            stationRecording = false;
             mode = Mode::recording;
             feedback(Cue::recording, "[RoutePilot] Recording.");
         } else {
@@ -169,7 +198,23 @@ void tick() {
             engaging = true;
         }
     }
-    if (mode == Mode::recording && !record(path, frame.truck)) return cancel();
+    if (mode == Mode::recording) {
+        if (!record(path, frame.truck)) return cancel();
+        if (armed && key == Key::option) {
+            armed = false;
+            stationRecording = true;
+            if (!mark(path, markers, frame.truck))
+                return feedback(Cue::takeover, "[RoutePilot] Stop fully after a longer approach to mark a station.");
+            if (markers.empty() || markers.back().index != path.size() - 1)
+                return feedback(Cue::recording, "[RoutePilot] Removed stop.");
+            switch (markers.back().kind) {
+                case Kind::check: return feedback(Cue::check, "[RoutePilot] Checkpoint marked.");
+                case Kind::toll: return feedback(Cue::toll, "[RoutePilot] Toll marked.");
+                case Kind::fuel: return feedback(Cue::fuel, "[RoutePilot] Fuel marked.");
+                case Kind::rest: return feedback(Cue::rest, "[RoutePilot] Rest marked.");
+            }
+        }
+    }
     if (mode == Mode::driving) {
         if (!driver.follow(path, frame, engaging, dt)) return cancel();
         if (engaging) feedback(Cue::driving, "[RoutePilot] Driving. Press Command to take over.");
@@ -177,6 +222,33 @@ void tick() {
     if (mode == Mode::navigation) {
         const auto before = navigator.phase;
         const auto sample = before == Phase::stopping ? MapSample{} : mapSample();
+        if (!visit.site && before == Phase::following && Navigator::metres(frame) > 25 &&
+            !sample.failed && sample.serial && sample.age >= 0 && sample.age <= .25 &&
+            driver.released(frame) && distance(frame.truck, navigator.last) <= 8 + frame.truck.speed * dt) {
+            if (visit.completed && distance(frame.truck, visit.completed->path.front()) > 24) visit.completed = nullptr;
+            const Station *site = entrance(learned, frame, visit.completed);
+            if (!site) site = entrance(indexed, frame, visit.completed);
+            if (site) {
+                visit.enter(*site, driver, frame);
+                navigator = {};
+                feedback(Cue::entering, "[RoutePilot] Following station lane. Watch traffic; Command to take over.");
+            }
+        }
+        if (visit.site) {
+            const auto previous = visit.stage;
+            if (const auto *error = visit.update(driver, frame, navigator, sample, dt, gesture == Gesture::clearance)) {
+                reset();
+                return feedback(Cue::takeover, error);
+            }
+            if (!visit.site) return feedback(Cue::driving, "[RoutePilot] Station exit. GPS reacquired.");
+            if (previous == visit.stage) return;
+            if (visit.stage == Stage::clearance) {
+                taps.resetForGate(key);
+                feedback(Cue::waiting, "[RoutePilot] Verify clearance and open barrier, then hold left Option for 1s and release.");
+            } else if (visit.stage == Stage::refuelling) feedback(Cue::fuel, "[RoutePilot] Filling tank.");
+            else if (visit.stage == Stage::resting) feedback(Cue::rest, "[RoutePilot] Rest requested.");
+            return;
+        }
         if (const auto *error = navigator.update(driver, frame, sample, dt)) {
             reset();
             return feedback(Cue::takeover, error);
@@ -197,17 +269,28 @@ void active(scs_u8_t, scs_context_t) {
     cancel();
 }
 
+constexpr scs_input_device_input_t axes[] = {
+    {"steering", "Steering", SCS_VALUE_TYPE_float, 0},
+    {"aforward", "Throttle", SCS_VALUE_TYPE_float, 0},
+    {"abackward", "Brake", SCS_VALUE_TYPE_float, 0},
+    {"parkingbrake", "Parking brake", SCS_VALUE_TYPE_bool, 0},
+    {"activate", "Station interaction", SCS_VALUE_TYPE_bool, 0},
+    {"engine", "Engine", SCS_VALUE_TYPE_bool, 0}
+};
+constexpr scs_u32_t axisCount = sizeof axes / sizeof axes[0];
+
 scs_result_t input(scs_input_event_t *out, scs_u32_t flags, scs_context_t) {
-    static scs_u32_t axis = 4;
+    static scs_u32_t axis = axisCount;
     if (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame) {
         axis = 0;
         try { tick(); } catch (...) { reset(); }
     }
-    if (axis >= 4) return SCS_RESULT_not_found;
+    if (axis >= axisCount) return SCS_RESULT_not_found;
     // Explicitly send neutral values every frame while idle; never leave a pedal latched.
     const double values[] = {driver.steer, driver.throttle, driver.brake};
+    const bool buttons[] = {driver.parkPulse, driver.activate, driver.enginePulse};
     out->input_index = axis;
-    if (axis == 3) out->value_bool.value = driver.parkPulse;
+    if (axis >= 3) out->value_bool.value = buttons[axis - 3];
     else out->value_float.value = static_cast<float>(values[axis]);
     ++axis;
     return SCS_RESULT_ok;
@@ -227,6 +310,9 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
                     SCS_TELEMETRY_EVENT_frame_start, SCS_TELEMETRY_EVENT_frame_end}) {
         if (api->register_for_event(id, event, nullptr) != SCS_RESULT_ok) return SCS_RESULT_generic_error;
     }
+    api->register_for_event(SCS_TELEMETRY_EVENT_configuration, event, nullptr);
+    if (version == SCS_TELEMETRY_VERSION_1_01)
+        api->register_for_event(SCS_TELEMETRY_EVENT_gameplay, event, nullptr);
     const auto flags = SCS_TELEMETRY_CHANNEL_FLAG_each_frame | SCS_TELEMETRY_CHANNEL_FLAG_no_value;
     for (auto *ch : channels) {
         if (api->register_for_channel(ch->name, SCS_U32_NIL, ch->type, flags, channel, ch) != SCS_RESULT_ok)
@@ -234,7 +320,7 @@ SCSAPI_RESULT scs_telemetry_init(scs_u32_t version, const scs_telemetry_init_par
     }
     for (auto *ch : optional) {
         if (api->register_for_channel(ch->name, SCS_U32_NIL, ch->type, flags, channel, ch) != SCS_RESULT_ok)
-            api->common.log(SCS_LOG_TYPE_warning, "[RoutePilot] Optional GPS channel unavailable.");
+            api->common.log(SCS_LOG_TYPE_warning, "[RoutePilot] Optional GPS or service channel unavailable.");
     }
     api->common.log(SCS_LOG_TYPE_message, "[RoutePilot] Telemetry ready.");
     return SCS_RESULT_ok;
@@ -244,17 +330,11 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t *p
     if (!params || version != SCS_INPUT_VERSION_1_00) return SCS_RESULT_unsupported;
     const auto *api = static_cast<const scs_input_init_params_v100_t *>(params);
     if (!isETS2(api->common)) return SCS_RESULT_unsupported;
-    static const scs_input_device_input_t axes[] = {
-        {"steering", "Steering", SCS_VALUE_TYPE_float, 0},
-        {"aforward", "Throttle", SCS_VALUE_TYPE_float, 0},
-        {"abackward", "Brake", SCS_VALUE_TYPE_float, 0},
-        {"parkingbrake", "Parking brake", SCS_VALUE_TYPE_bool, 0}
-    };
     scs_input_device_t device{};
     device.name = "routepilot";
     device.display_name = "RoutePilot";
     device.type = SCS_INPUT_DEVICE_TYPE_semantical;
-    device.input_count = 4;
+    device.input_count = axisCount;
     device.inputs = axes;
     device.input_active_callback = active;
     device.input_event_callback = input;
@@ -271,5 +351,7 @@ SCSAPI_VOID scs_input_shutdown() {
 
 SCSAPI_VOID scs_telemetry_shutdown() {
     running = fresh = false;
+    capacity = -1;
+    tolls = 0;
     reset();
 }

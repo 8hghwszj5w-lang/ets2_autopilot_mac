@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace pilot {
@@ -44,24 +45,34 @@ struct Frame {
     bool parked, engine;
     double remaining = -1, scale = 0;
     int gear = 0;
+    double litres = -1, capacity = -1, rangeKm = -1;
+    int restMinutes = INT32_MIN;
+    bool fuelWarning = false;
+    uint64_t tolls = 0;
+};
+
+struct Approach {
+    size_t stop; // path.size() on the exit leg
+    double toStop = 150, toEnd = 150;
 };
 
 struct Driver {
     size_t segment = 0;
     double steer = 0, throttle = 0, brake = 0;
-    bool parkPulse = false;
+    bool parkPulse = false, activate = false, enginePulse = false;
 
     // Steering telemetry is left-positive, the semantic axis right-positive.
-    bool released(const Frame &f) const {
-        return f.truck.valid() && !f.parked && f.engine && f.cruise == 0 &&
-               std::abs(f.steer + steer) < 0.25 && f.throttle <= throttle + 0.18 &&
-               f.brake <= brake + 0.08 && std::isfinite(f.heading) && std::isfinite(f.limit);
+    bool untouched(const Frame &f) const {
+        return f.truck.valid() && f.cruise == 0 &&
+               std::abs(f.steer + steer) < 0.25 && f.throttle >= 0 && f.throttle <= throttle + 0.18 &&
+               f.brake >= 0 && f.brake <= brake + 0.08 && std::isfinite(f.heading) && std::isfinite(f.limit);
     }
+    bool released(const Frame &f) const { return !f.parked && f.engine && untouched(f); }
 
     // Called with a validated route; a false result requires immediate disengagement.
-    bool follow(const Route &path, const Frame &f, bool engaging, double dt) {
+    bool follow(const Route &path, const Frame &f, bool engaging, double dt, Approach *leg = nullptr) {
         const Point p = f.truck;
-        if (!released(f) || p.speed < (engaging ? 2.0 : 1.0)) return false;
+        if (!released(f) || p.speed < (leg ? -0.1 : engaging ? 2.0 : 1.0)) return false;
 
         // North is -Z, west is -X. Match by projection, height and direction. After
         // engagement search only nearby segments, not other passes through an intersection.
@@ -82,9 +93,11 @@ struct Driver {
         if (offset < 0) return false;
 
         // Pure pursuit plus a braking envelope for recorded slowdowns and the route end.
-        const double look = std::clamp(5.0 + 0.85 * p.speed, 7.0, 25.0);
+        const double look = leg ? std::clamp(4.5 + 0.65 * p.speed, 5.0, 11.0)
+                                : std::clamp(5.0 + 0.85 * p.speed, 7.0, 25.0);
         double target = f.limit > 0 ? std::min(f.limit, 20.0) : 20.0;
         double ahead = -offset, tx = path.back().x, tz = path.back().z;
+        if (leg && leg->stop <= segment) leg->toStop = -offset;
         for (size_t i = segment + 1; i < path.size() && ahead < 150; ++i) {
             const Point a = path[i - 1], b = path[i];
             const double len = distance(a, b);
@@ -93,20 +106,36 @@ struct Driver {
                 tz = a.z + (b.z - a.z) * (look - ahead) / len;
             }
             ahead += len;
+            if (leg && i == leg->stop) leg->toStop = ahead;
             const double v = std::max(3.0, b.speed);
             target = std::min(target, std::sqrt(v * v + 3.0 * ahead));
         }
         if (ahead < 7) return false; // hand back before the end, never brake into reverse
+        if (leg) {
+            leg->toEnd = ahead;
+            const double gap = std::max(0.0, leg->toStop - 0.35);
+            target = std::min({target, 5.0, std::sqrt(1.9 * gap), 0.45 + gap * 0.6});
+        }
         const double dx = tx - p.x, dz = tz - p.z;
         if (-s * dx - c * dz < 3) return false;
         const double k = 2 * (dx * c - dz * s) / (dx * dx + dz * dz);
         target = std::min({target, std::sqrt(1.6 / std::max(0.001, std::abs(k))),
                            std::sqrt(3.0 * (ahead - 5))});
-        const double desired = std::clamp(std::atan(4.0 * k) / 0.60, -0.65, 0.65);
+        const double lock = leg ? 0.9 : 0.65;
+        const double desired = std::clamp(std::atan(4.0 * k) / 0.60, -lock, lock);
         const double slew = 1.8 * std::min(dt, 0.08);
         steer += std::clamp(desired - steer, -slew, slew);
-        throttle = std::clamp(0.1 + (target - p.speed) * 0.25, 0.0, 0.55);
-        brake = std::clamp((p.speed - target - 0.4) * 0.2, 0.0, 0.65);
+        if (leg) {
+            throttle = f.gear > 0 ? std::clamp(0.07 + (target - p.speed) * 0.3, 0.0, 0.45) : 0;
+            brake = std::clamp((p.speed - target - 0.25) * 0.36, 0.0, 0.85);
+            if (leg->toStop <= 0.55) {
+                throttle = 0;
+                brake = std::clamp(0.35 + 0.18 * p.speed, 0.35, 0.85);
+            }
+        } else {
+            throttle = std::clamp(0.1 + (target - p.speed) * 0.25, 0.0, 0.55);
+            brake = std::clamp((p.speed - target - 0.4) * 0.2, 0.0, 0.65);
+        }
         return true;
     }
 };

@@ -12,6 +12,8 @@ namespace pilot {
 // The test host supplies keys and route storage without touching the player's data.
 Key key = Key::released;
 Route saved;
+Stations learnedSites, mapSites;
+bool savedOK = true;
 MapSample sample;
 bool capturing = false;
 Cue lastCue{};
@@ -22,16 +24,24 @@ MapSample mapSample() { assert(capturing); return sample; }
 void stopMap() { capturing = false; }
 bool save(const Route &path) { saved = path; return true; }
 Route load() { return saved; }
+bool loadStations(Stations &sites, bool learned) {
+    sites = learned ? learnedSites : mapSites;
+    return savedOK;
+}
+bool saveStation(const Station &s) { return remember(learnedSites, s); }
 } // namespace pilot
 
 using namespace pilot;
-using Axes = std::array<float, 4>;
+using Axes = std::array<float, 6>;
 struct GPS {
     float left = 0, scale = 3, limit = 0;
     int gear = 1;
-    bool parked = false;
+    bool parked = false, engine = true;
+    float litres = 600;
+    int rest = 500;
 } gps;
 Guide navigationTests();
+void stationTests(const Guide &, const char *);
 scs_input_device_t device{};
 scs_telemetry_event_callback_t onEvent;
 struct Binding { scs_value_type_t type; scs_telemetry_channel_callback_t fn; void *ctx; };
@@ -43,11 +53,11 @@ void init(decltype(&scs_input_init) input, decltype(&scs_telemetry_init) telemet
     in.common.game_id = tel.common.game_id = "eut2";
     in.common.log = tel.common.log = [](scs_log_type_t, const char *) {};
     in.register_device = [](const scs_input_device_t *d) {
-        assert(d->type == SCS_INPUT_DEVICE_TYPE_semantical && d->input_count == 4);
-        const std::string names[] = {"steering", "aforward", "abackward", "parkingbrake"};
-        for (int i = 0; i < 4; ++i) {
+        assert(d->type == SCS_INPUT_DEVICE_TYPE_semantical && d->input_count == Axes{}.size());
+        const std::string names[] = {"steering", "aforward", "abackward", "parkingbrake", "activate", "engine"};
+        for (unsigned i = 0; i < d->input_count; ++i) {
             assert(d->inputs[i].name == names[i]);
-            assert(d->inputs[i].value_type == (i == 3 ? SCS_VALUE_TYPE_bool : SCS_VALUE_TYPE_float));
+            assert(d->inputs[i].value_type == (i >= 3 ? SCS_VALUE_TYPE_bool : SCS_VALUE_TYPE_float));
         }
         device = *d;
         return SCS_RESULT_ok;
@@ -77,7 +87,7 @@ Axes poll(Key k = Key::released) {
         const auto flags = i ? 0 : SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame;
         assert(device.input_event_callback(&e, flags, nullptr) == SCS_RESULT_ok);
         assert(e.input_index == i);
-        axes[i] = i == 3 ? e.value_bool.value : e.value_float.value;
+        axes[i] = i >= 3 ? e.value_bool.value : e.value_float.value;
     }
     assert(device.input_event_callback(&e, 0, nullptr) == SCS_RESULT_not_found);
     return axes;
@@ -90,7 +100,9 @@ Axes step(Key k, int metres, float speed = 10, float brake = 0, bool missing = f
         value.type = b.type;
         if (name == "truck.world.placement") value.value_dplacement.position.z = -metres;
         else if (name == "truck.brake.parking") value.value_bool.value = gps.parked;
-        else if (b.type == SCS_VALUE_TYPE_bool) value.value_bool.value = name == "truck.engine.enabled";
+        else if (b.type == SCS_VALUE_TYPE_bool) value.value_bool.value = name == "truck.engine.enabled" && gps.engine;
+        else if (name == "truck.fuel.amount") value.value_float.value = gps.litres;
+        else if (name == "rest.stop") value.value_s32.value = gps.rest;
         else if (name == "truck.displayed.gear") value.value_s32.value = gps.gear;
         else if (name == "truck.navigation.distance") value.value_float.value = gps.left;
         else if (name == "truck.navigation.speed.limit") value.value_float.value = gps.limit;
@@ -209,8 +221,84 @@ void navigationSDK(const Guide &straight) {
     assert(poll() == Axes{} && !capturing);
 }
 
+void stationSDK(const Guide &straight) {
+    const auto idle = Key::released;
+    gps = {900};
+    saved.clear();
+    // A double tap *while recording* cycles markers, never starts navigation.
+    step(idle, 0);
+    for (int i = 0; i <= 80; i += 2) {
+        step(i ? idle : Key::record, i, 4);
+        if (i != 40) continue;
+        for (Cue cue : {Cue::check, Cue::toll, Cue::fuel, Cue::rest, Cue::recording, Cue::check, Cue::toll}) {
+            assert(step(Key::option, i, 0) == Axes{} && lastCue == cue && !capturing);
+            assert(step(idle, i, 0) == Axes{});
+        }
+    }
+    step(Key::record, 81);
+    assert(lastCue == Cue::saved && learnedSites.size() == 1 && saved.empty());
+    auto &stop = learnedSites.front().stops.front();
+    assert(stop.index == 20 && stop.kind == Kind::toll);
+    auto enter = [&] {
+        sample = {straight, 1};
+        gps.parked = false;
+        gps.engine = true;
+        for (auto key : {idle, Key::option, idle, Key::option, idle}) assert(step(key, 0, 0) == Axes{});
+        if (!savedOK) { assert(!capturing && lastCue == Cue::takeover); return; }
+        ++sample.serial;
+        assert(step(idle, 0, 0)[1] > 0 && lastCue == Cue::driving);
+        assert(step(idle, 1, 3)[1] > 0 && lastCue == Cue::entering);
+        sample.guide = {}; // red line disappears off the highway
+        for (int i = 5; i < 40; i += 5) assert(step(idle, i, 3)[3] == 0);
+        auto a = step(idle, 40, 0);
+        assert(a[3] && !a[4] && !a[5] && a[2] > 0);
+        gps.parked = true;
+    };
+    savedOK = false;
+    enter();
+    savedOK = true;
+    for (bool paid : {false, true}) {
+        enter();
+        scs_telemetry_gameplay_event_t receipt{};
+        receipt.id = "player.tollgate.paid";
+        if (paid) onEvent(SCS_TELEMETRY_EVENT_gameplay, &receipt, nullptr);
+        assert(step(idle, 40, 0)[4] == !paid && lastCue == Cue::waiting);
+        onEvent(SCS_TELEMETRY_EVENT_gameplay, &receipt, nullptr);
+        assert(step(idle, 40, 0) == Axes{});
+        for (auto k : {Key::option, idle, Key::option, idle}) assert(step(k, 40, 0) == Axes{});
+        assert(!capturing && lastCue == Cue::takeover);
+    }
+    scs_named_value_t attr[2]{};
+    attr[0].name = "fuel.capacity";
+    attr[0].value.type = SCS_VALUE_TYPE_float;
+    attr[0].value.value_float.value = 800;
+    scs_telemetry_configuration_t cfg{};
+    cfg.id = "truck";
+    cfg.attributes = attr;
+    onEvent(SCS_TELEMETRY_EVENT_configuration, &cfg, nullptr);
+    stop.kind = Kind::fuel;
+    gps.litres = 100;
+    enter();
+    assert(step(idle, 40, 0)[5] == 1 && step(idle, 40, 0) == Axes{});
+    gps.engine = false;
+    assert(step(idle, 40, 0)[4] == 1 && lastCue == Cue::fuel);
+    assert(step(Key::cancel, 40, 0) == Axes{} && !capturing);
+    stop.kind = Kind::rest;
+    gps.rest = 20;
+    mapSites.swap(learnedSites);
+    enter();
+    assert(step(idle, 40, 0)[5] == 1);
+    gps.engine = false;
+    assert(step(idle, 40, 0)[4] == 1 && lastCue == Cue::rest);
+    onEvent(SCS_TELEMETRY_EVENT_paused, nullptr, nullptr);
+    assert(poll() == Axes{} && !capturing);
+    onEvent(SCS_TELEMETRY_EVENT_started, nullptr, nullptr);
+    assert(step(idle, 40, 0) == Axes{});
+    std::puts("OK: station recording, toll event, six SDK controls, cancellation during fuel/rest");
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!lib) { std::puts(dlerror()); return 1; }
     init(reinterpret_cast<decltype(&scs_input_init)>(dlsym(lib, "scs_input_init")),
@@ -227,6 +315,9 @@ int main(int argc, char **argv) {
     curves(1);
     curves(-1);
     std::puts("OK: recording, playback, speed control, disengagement, left/right turns");
-    navigationSDK(navigationTests());
+    const auto straight = navigationTests();
+    navigationSDK(straight);
     std::puts("OK: navigation interlocks, launch, speed limit, loss of guidance and confirmed parking");
+    stationSDK(straight);
+    stationTests(straight, argc == 3 ? argv[2] : nullptr);
 }
