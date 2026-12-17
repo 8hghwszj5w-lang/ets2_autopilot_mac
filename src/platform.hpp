@@ -2,8 +2,25 @@
 #include "map.hpp"
 #include "stations.hpp"
 #include <chrono>
+#include <atomic>
 
 namespace pilot {
+struct Dashboard {
+    std::atomic<int> command{0}, cap{36}, speed{0}, state{0}, signal{0};
+    std::atomic<const char *> note{"等待游戏遥测"};
+    std::atomic<long long> heartbeat{0}, requestTime{0};
+    static long long now() {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+};
+inline Dashboard hud;
+#ifdef ROUTEPILOT_UI
+void dashboard(bool show);
+#else
+inline void dashboard(bool) {}
+#endif
+
 enum class Key { released, partial, record, drive, option, cancel };
 enum class Gesture { none, navigation, clearance };
 

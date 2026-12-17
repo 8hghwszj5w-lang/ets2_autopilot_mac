@@ -182,6 +182,17 @@ void navigationSDK(const Guide &straight) {
     gps.gear = -1;
     request();
     assert(!capturing);
+    gps = {900};
+    sample = {straight, 1};
+    hud.cap = 12;
+    hud.requestTime = Dashboard::now();
+    hud.command = 1;
+    assert(step(idle, 0, 5) == Axes{} && hud.state == 4);
+    ++sample.serial;
+    assert(step(idle, 1, 5)[2] > 0 && hud.state == 5);
+    hud.command = 2;
+    assert(step(idle, 2, 5) == Axes{} && !hud.state && !capturing);
+    hud.cap = 36;
     for (int reason = 0; reason < 11; ++reason) {
         gps = {900};
         if (reason == 10) gps.left = 36;

@@ -25,7 +25,7 @@ $(SDK)/.ready: $(ARCHIVE)
 
 $(PLUGIN): $(COMMON) src/mac.mm src/capture.mm Makefile
 	@mkdir -p dist
-	$(CXX) $(FLAGS) -dynamiclib -fobjc-arc -framework AppKit -weak_framework ScreenCaptureKit \
+	$(CXX) $(FLAGS) -DROUTEPILOT_UI -dynamiclib -fobjc-arc -framework AppKit -weak_framework ScreenCaptureKit \
 		-framework CoreMedia -framework CoreVideo -lz $(SOURCES) src/mac.mm src/capture.mm -o $@ \
 		-Wl,-exported_symbol,_scs_input_init,-exported_symbol,_scs_input_shutdown \
 		-Wl,-exported_symbol,_scs_telemetry_init,-exported_symbol,_scs_telemetry_shutdown

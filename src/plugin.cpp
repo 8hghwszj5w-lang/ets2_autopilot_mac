@@ -65,11 +65,13 @@ scs_log_t logger = nullptr;
 
 void feedback(Cue cue, const char *message) {
     if (logger) logger(SCS_LOG_TYPE_message, message);
+    hud.note = message + 13;
     sound(cue);
 }
 
 void reset() {
     if (mode == Mode::navigation) stopMap();
+    hud.state = hud.signal = 0;
     mode = Mode::idle;
     driver = {};
     navigator = {};
@@ -145,14 +147,24 @@ void tick() {
     const auto elapsed = now - polled;
     polled = now;
     const auto key = hotkey();
+    const int cmd = hud.command.exchange(0);
+    if (cmd == 2) return cancel();
     if (!running || !fresh || key == Key::cancel || now - received > 250ms || elapsed > 250ms) {
+        const bool wasActive = mode != Mode::idle;
         cancel();
+        if (wasActive || cmd) hud.note = key == Key::cancel ? "手动接管 / 游戏失焦" : "暂停或遥测间隔超过 250 ms，请重试";
         return;
     }
+    hud.heartbeat = Dashboard::now();
+    hud.speed = int(std::round(frame.truck.speed * 3.6));
+    const double cap = hud.cap.load() / 3.6;
+    if (frame.limit <= 0 || frame.limit > cap) frame.limit = cap;
+    const bool start = cmd == 1 && mode == Mode::idle && Dashboard::now() - hud.requestTime.load() < 500;
+    if (start) taps = {};
     const auto gesture = mode == Mode::recording ? Gesture::none : taps.update(key, now);
-    const bool navigate = gesture == Gesture::navigation;
+    const bool navigate = start || gesture == Gesture::navigation;
     if (key == Key::released) armed = true;
-    const bool pressed = armed && (key == Key::record || key == Key::drive || navigate);
+    const bool pressed = start || (armed && (key == Key::record || key == Key::drive || navigate));
     const double dt = std::chrono::duration<double>(elapsed).count();
     bool engaging = false;
     if (pressed) {
@@ -170,7 +182,9 @@ void tick() {
         if (mode != Mode::idle) return cancel();
         if (navigate) {
             if (!Navigator::canStart(frame))
-                return feedback(Cue::takeover, "[RoutePilot] Need GPS, forward gear, released controls and speed <= 43 km/h.");
+                return feedback(Cue::takeover, !frame.engine ? "[RoutePilot] 请启动发动机" : frame.parked ? "[RoutePilot] 请松开手刹" :
+                    frame.gear <= 0 ? "[RoutePilot] 请挂前进挡" : frame.truck.speed > 12 ? "[RoutePilot] 请减速到 43 km/h 以下" :
+                    Navigator::metres(frame) <= 10 ? "[RoutePilot] 请设置更远的 GPS 目的地" : "[RoutePilot] 关闭巡航，松开方向、油门和刹车");
             if (!loadStations(learned, true) || !loadStations(indexed, false))
                 return feedback(Cue::takeover, "[RoutePilot] Bad station file. Check learned.rps and map.rps.");
             if (logger) {
@@ -222,6 +236,7 @@ void tick() {
     if (mode == Mode::navigation) {
         const auto before = navigator.phase;
         const auto sample = before == Phase::stopping ? MapSample{} : mapSample();
+        hud.signal = sample.failed ? -1 : !sample.serial ? 0 : sample.age > .25 ? 1 : sample.guide.valid() ? 3 : 2;
         if (!visit.site && before == Phase::following && Navigator::metres(frame) > 25 &&
             !sample.failed && sample.serial && sample.age >= 0 && sample.age <= .25 &&
             driver.released(frame) && distance(frame.truck, navigator.last) <= 8 + frame.truck.speed * dt) {
@@ -283,7 +298,11 @@ scs_result_t input(scs_input_event_t *out, scs_u32_t flags, scs_context_t) {
     static scs_u32_t axis = axisCount;
     if (flags & SCS_INPUT_EVENT_CALLBACK_FLAG_first_in_frame) {
         axis = 0;
-        try { tick(); } catch (...) { reset(); }
+        try {
+            tick();
+            hud.state = mode == Mode::idle ? 0 : mode == Mode::recording ? 1 : mode == Mode::driving ? 2 :
+                visit.site ? 3 : navigator.phase == Phase::searching ? 4 : navigator.phase == Phase::following ? 5 : 6;
+        } catch (...) { reset(); }
     }
     if (axis >= axisCount) return SCS_RESULT_not_found;
     // Explicitly send neutral values every frame while idle; never leave a pedal latched.
@@ -339,6 +358,7 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t *p
     device.input_active_callback = active;
     device.input_event_callback = input;
     if (api->register_device(&device) != SCS_RESULT_ok) return SCS_RESULT_generic_error;
+    dashboard(true);
     logger = api->common.log;
     logger(SCS_LOG_TYPE_message, "[RoutePilot] Input ready. Default off.");
     return SCS_RESULT_ok;
@@ -346,6 +366,7 @@ SCSAPI_RESULT scs_input_init(scs_u32_t version, const scs_input_init_params_t *p
 
 SCSAPI_VOID scs_input_shutdown() {
     reset();
+    dashboard(false);
     logger = nullptr;
 }
 
