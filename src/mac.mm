@@ -91,7 +91,7 @@ using pilot::Dashboard;
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (void)action:(NSButton *)button {
     if (button.tag >= 3) {
-        hud.cap = std::clamp(hud.cap.load() + (button.tag == 3 ? -3 : 3), 9, 36);
+        hud.adjust(int(button.tag - 10));
     } else if (button.tag == 2) hud.command = 2;
     else if (NSApp.active && !hud.state && Dashboard::now()-hud.heartbeat < 350) {
         hud.requestTime = Dashboard::now();
@@ -127,7 +127,7 @@ void dashboard(bool show) {
         [panel orderOut:nil]; panel = nil;
         if (!show) return;
         NSRect screen = NSScreen.mainScreen.visibleFrame;
-        panel = [[RPPanel alloc] initWithContentRect:NSMakeRect(screen.origin.x+24, NSMaxY(screen)-218, 326, 192)
+        panel = [[RPPanel alloc] initWithContentRect:NSMakeRect(screen.origin.x+24, NSMaxY(screen)-256, 326, 230)
             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
         panel.level = NSFloatingWindowLevel;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -141,15 +141,16 @@ void dashboard(bool show) {
             l.textColor = NSColor.whiteColor;
             [panel.contentView addSubview:l]; return l;
         };
-        panel.statusLine = label(155,23,14);
+        panel.statusLine = label(193,23,14);
         panel.statusLine.textColor = NSColor.systemMintColor;
-        panel.speedLine = label(116,30,20);
+        panel.speedLine = label(154,30,20);
         panel.detail = label(51,61,13);
-        NSArray *titles = @[@"启动 GPS", @"停止接管", @"−", @"+"];
-        for (int i=0;i<4;i++) {
+        NSArray *titles = @[@"启动 GPS", @"停止接管", @"−5", @"−1", @"+1", @"+5"];
+        const int tags[] = {1, 2, 5, 9, 11, 15};
+        for (int i=0;i<6;i++) {
             NSButton *b = [NSButton buttonWithTitle:titles[i] target:panel action:@selector(action:)];
-            b.tag = i+1;
-            b.frame = i<2 ? NSMakeRect(12+i*152,10,150,34) : NSMakeRect(224+(i-2)*44,116,42,32);
+            b.tag = tags[i];
+            b.frame = i<2 ? NSMakeRect(12+i*152,10,150,34) : NSMakeRect(12+(i-2)*76,116,74,32);
             if (!i) panel.startButton = b;
             [panel.contentView addSubview:b];
         }

@@ -9,6 +9,9 @@ struct Dashboard {
     std::atomic<int> command{0}, cap{36}, speed{0}, state{0}, signal{0};
     std::atomic<const char *> note{"等待游戏遥测"};
     std::atomic<long long> heartbeat{0}, requestTime{0};
+    void adjust(int delta) {
+        cap = std::clamp(cap.load() + delta, 9, 36);
+    }
     static long long now() {
         using namespace std::chrono;
         return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
